@@ -439,6 +439,95 @@ public sealed class Tp2Qwen4Engine : IInferenceEngine, IMtpEngine
         return res;
     }
 
+    public SpeculativeStepResult SpeculativeStepSampled(
+        int curTok,
+        int maxDraft,
+        SamplingOptions sampling,
+        Random rng,
+        int eos0,
+        int eos1 = -1)
+    {
+        if (!HasMtp || !MtpEnabled || maxDraft <= 0)
+        {
+            ForwardToken(curTok);
+            var dist = SamplingDistribution.FromLogits(GetLogits(), sampling);
+            return new SpeculativeStepResult(new[] { dist.Sample(rng) }, 0, 0, false);
+        }
+
+        int capDraft = Math.Min(maxDraft, Qwen4Engine.MaxSmallM - 1);
+        maxDraft = _mtpMaxDraft > 0 ? Math.Min(capDraft, _mtpMaxDraft) : capDraft;
+        int oldPos = Pos;
+        RunParallel(r => _engines[r].EnsureMtpSyncedBeforeDraft(oldPos));
+
+        int vocab = Cfg.Vocab;
+        int half = _engines[0].Cfg.Vocab;
+        var drafts = new List<int>(maxDraft);
+        var draftDists = new List<SamplingDistribution>(maxDraft);
+        var draftLogits = new float[vocab];
+        int tok = curTok;
+        for (int i = 0; i < maxDraft; i++)
+        {
+            int step = i;
+            int tCur = tok;
+            RunParallel(r => _engines[r].MtpDraftStepLocal(tCur, oldPos + step, usePendingH: step == 0));
+            RunParallel(r => _engines[r].ReadMtpLogits(draftLogits, r == 0 ? 0 : half));
+            var q = SamplingDistribution.FromLogits(draftLogits, sampling, applyRepeatPenalty: false);
+            int d = q.Sample(rng);
+            drafts.Add(d);
+            draftDists.Add(q);
+            if (d == eos0 || (eos1 >= 0 && d == eos1)) break;
+            tok = d;
+        }
+        LastDraftCount = drafts.Count;
+
+        int m = 1 + drafts.Count;
+        var batch = new int[m];
+        batch[0] = curTok;
+        for (int i = 0; i < drafts.Count; i++) batch[1 + i] = drafts[i];
+
+        int pleBefore = _engines[0].CapturePleWrite();
+        var convBefore0 = _engines[0].CaptureConvWrites();
+        var convBefore1 = _engines[1].CaptureConvWrites();
+        float[] ple = _engines[0].ComputePleBatchHost(batch, 0, m);
+        RunParallel(r => _engines[r].ForwardSmallBatch(batch, m, ple, saveSnaps: true));
+
+        var targetLogits = new float[m * vocab];
+        RunParallel(r => _engines[r].ReadBatchedLogits(m, targetLogits, vocab, r == 0 ? 0 : half));
+
+        var recent = new List<int>(sampling.RecentTokens);
+        int accepted = 0;
+        int nextTok = -1;
+        bool rejected = false;
+        for (int i = 0; i < m; i++)
+        {
+            var row = new ReadOnlySpan<float>(targetLogits, i * vocab, vocab);
+            var p = SamplingDistribution.FromLogits(row, sampling, recent);
+            if (i < drafts.Count)
+            {
+                int d = drafts[i];
+                if (SamplingDistribution.AcceptDraft(p.ProbabilityOf(d), draftDists[i].ProbabilityOf(d), rng))
+                {
+                    accepted++;
+                    recent.Add(d);
+                    continue;
+                }
+                nextTok = SamplingDistribution.Residual(p, draftDists[i]).Sample(rng);
+                rejected = true;
+                break;
+            }
+            nextTok = p.Sample(rng);
+        }
+        LastAcceptedCount = accepted;
+
+        int nKept = 1 + accepted;
+        RunParallel(r => _engines[r].RollbackTrunkAndSyncMtp(oldPos, batch, nKept, pleBefore, r == 0 ? convBefore0 : convBefore1));
+
+        var res = new int[accepted + 1];
+        for (int i = 0; i < accepted; i++) res[i] = drafts[i];
+        res[accepted] = nextTok;
+        return new SpeculativeStepResult(res, drafts.Count, accepted, rejected);
+    }
+
     public int GreedyNext()
     {
         if (Qwen4Engine.HostProf)

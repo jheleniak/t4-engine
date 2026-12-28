@@ -10,6 +10,7 @@
        CUDA, ASP.NET hosting, or a model file. -->
   <ItemGroup>
     <Compile Include="..\..\src\T4Engine\Server\ApiKeyAuth.cs" Link="ApiKeyAuth.cs" />
+    <Compile Include="..\..\src\T4Engine\Inference\SamplingDistribution.cs" Link="SamplingDistribution.cs" />
   </ItemGroup>
 
   <ItemGroup>

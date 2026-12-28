@@ -29,4 +29,11 @@ public interface IMtpEngine
     int LastDraftCount { get; }
     int LastAcceptedCount { get; }
     int[] SpeculativeStepGreedy(int curTok, int maxDraft, int eos0, int eos1 = -1);
+    SpeculativeStepResult SpeculativeStepSampled(
+        int curTok,
+        int maxDraft,
+        SamplingOptions sampling,
+        Random rng,
+        int eos0,
+        int eos1 = -1);
 }
