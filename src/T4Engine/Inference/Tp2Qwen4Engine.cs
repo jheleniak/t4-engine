@@ -469,7 +469,7 @@ public sealed class Tp2Qwen4Engine : IInferenceEngine, IMtpEngine
         {
             int step = i;
             int tCur = tok;
-            RunParallel(r => _engines[r].MtpDraftStepLocal(tCur, oldPos + step, usePendingH: step == 0));
+            RunParallel(r => _engines[r].MtpDraftStepLocal(tCur, oldPos + step, usePendingH: step == 0, needArgmax: false));
             RunParallel(r => _engines[r].ReadMtpLogits(draftLogits, r == 0 ? 0 : half));
             var q = SamplingDistribution.FromLogits(draftLogits, sampling, applyRepeatPenalty: false);
             int d = q.Sample(rng);

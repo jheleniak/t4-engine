@@ -1830,8 +1830,13 @@ public sealed class Qwen4Engine : IInferenceEngine, IMtpEngine
         }
     }
 
-    internal (float val, int id, float val2) MtpDraftStepLocal(int tok, int pos, bool usePendingH)
+    internal (float val, int id, float val2) MtpDraftStepLocal(int tok, int pos, bool usePendingH, bool needArgmax = true)
     {
+        // Sampled MTP reads the full draft logits from _mtpLogits. The fused
+        // argmax GEMV reuses _mtpLogits as triples scratch and does not
+        // materialize logits, so sampled drafting must request the
+        // non-fused path (argmaxLogits: false) even though it ignores the
+        // returned argmax triple.
         if (usePendingH && _mtpDeferredCount > 0)
         {
             int cnt = _mtpDeferredCount;
@@ -1840,13 +1845,14 @@ public sealed class Qwen4Engine : IInferenceEngine, IMtpEngine
             var ids = new int[m];
             for (int i = 0; i < cnt; i++) ids[i] = _mtpDeferredIds[i];
             ids[cnt] = tok;
-            RunMtpSmallBatch(ids, m, _mtpH, pos - cnt, computeLogits: true, argmaxLogits: true);
+            RunMtpSmallBatch(ids, m, _mtpH, pos - cnt, computeLogits: true, argmaxLogits: needArgmax);
         }
         else
         {
             IntPtr hSrc = usePendingH ? _dPendingH : _mtpOutH;
-            RunMtpSmallBatch(new[] { tok }, 1, hSrc, pos, computeLogits: true, argmaxLogits: true);
+            RunMtpSmallBatch(new[] { tok }, 1, hSrc, pos, computeLogits: true, argmaxLogits: needArgmax);
         }
+        if (!needArgmax) return (0f, -1, 0f);
         Cuda.DtoH(_argmaxPairs, _argmaxPairsHost, 3);
         return (BitConverter.Int32BitsToSingle(_argmaxPairsHost[1]), _argmaxPairsHost[0], BitConverter.Int32BitsToSingle(_argmaxPairsHost[2]));
     }
@@ -2009,7 +2015,7 @@ public sealed class Qwen4Engine : IInferenceEngine, IMtpEngine
         int tok = curTok;
         for (int i = 0; i < maxDraft; i++)
         {
-            MtpDraftStepLocal(tok, oldPos + i, usePendingH: i == 0);
+            MtpDraftStepLocal(tok, oldPos + i, usePendingH: i == 0, needArgmax: false);
             ReadMtpLogits(draftLogits, 0);
             var q = SamplingDistribution.FromLogits(draftLogits, sampling, applyRepeatPenalty: false);
             int d = q.Sample(rng);
