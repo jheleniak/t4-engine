@@ -122,7 +122,8 @@ public static class OpenAiServer
         {
             string? origin = ctx.Request.Headers.Origin.FirstOrDefault();
             bool corsAllowed = !string.IsNullOrEmpty(origin)
-                && opts.CorsOrigins.Contains(origin, StringComparer.OrdinalIgnoreCase);
+                && (opts.CorsOrigins.Contains("*", StringComparer.Ordinal)
+                    || opts.CorsOrigins.Contains(origin, StringComparer.OrdinalIgnoreCase));
             if (corsAllowed)
             {
                 ctx.Response.Headers["Access-Control-Allow-Origin"] = origin!;
@@ -130,27 +131,28 @@ public static class OpenAiServer
                 ctx.Response.Headers["Access-Control-Allow-Methods"] = "GET, POST, OPTIONS";
                 ctx.Response.Headers["Vary"] = "Origin";
             }
-            if (HttpMethods.IsOptions(ctx.Request.Method))
-            {
-                ctx.Response.StatusCode = corsAllowed ? 204 : 403;
-                return;
-            }
-
-            // /health stays unauthenticated for local supervisors/load balancers;
-            // model and generation endpoints require the key when one is configured.
-            if (!ctx.Request.Path.Equals("/health", StringComparison.OrdinalIgnoreCase)
-                && !ApiKeyAuth.IsAuthorized(opts.ApiKey, ctx.Request.Headers.Authorization.FirstOrDefault()))
-            {
-                ctx.Response.StatusCode = 401;
-                ctx.Response.Headers["WWW-Authenticate"] = "Bearer";
-                await Results.Json(new
-                {
-                    error = new { message = "Missing or invalid API key.", type = "authentication_error", param = (string?)null, code = "invalid_api_key" }
-                }, JsonOpts, statusCode: 401).ExecuteAsync(ctx);
-                return;
-            }
             try
             {
+                if (HttpMethods.IsOptions(ctx.Request.Method))
+                {
+                    ctx.Response.StatusCode = corsAllowed ? 204 : 403;
+                    return;
+                }
+
+                // /health stays unauthenticated for local supervisors/load balancers;
+                // model and generation endpoints require the key when one is configured.
+                if (!ctx.Request.Path.Equals("/health", StringComparison.OrdinalIgnoreCase)
+                    && !ApiKeyAuth.IsAuthorized(opts.ApiKey, ctx.Request.Headers.Authorization.FirstOrDefault()))
+                {
+                    ctx.Response.StatusCode = 401;
+                    ctx.Response.Headers["WWW-Authenticate"] = "Bearer";
+                    await Results.Json(new
+                    {
+                        error = new { message = "Missing or invalid API key.", type = "authentication_error", param = (string?)null, code = "invalid_api_key" }
+                    }, JsonOpts, statusCode: 401).ExecuteAsync(ctx);
+                    return;
+                }
+
                 await next();
                 if (ctx.Response.StatusCode >= 400)
                     Console.Error.WriteLine($"[serve] {ctx.Request.Method} {ctx.Request.Path} -> HTTP {ctx.Response.StatusCode}");
