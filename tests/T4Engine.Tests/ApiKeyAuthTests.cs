@@ -8,6 +8,7 @@ public sealed class ApiKeyAuthTests
     [Theory]
     [InlineData(null, null)]
     [InlineData("", null)]
+    [InlineData("   ", null)]
     [InlineData(null, "Bearer anything")]
     public void NoConfiguredKey_AllowsRequests(string? configured, string? header)
         => Assert.True(ApiKeyAuth.IsAuthorized(configured, header));
@@ -16,6 +17,7 @@ public sealed class ApiKeyAuthTests
     [InlineData("secret", "Bearer secret")]
     [InlineData("secret", "bearer secret")]
     [InlineData("secret", "Bearer   secret  ")]
+    [InlineData("  secret  ", "Bearer secret")]
     public void MatchingBearerKey_AllowsRequests(string configured, string header)
         => Assert.True(ApiKeyAuth.IsAuthorized(configured, header));
 
