@@ -96,6 +96,7 @@ Every optimization in T4Engine is **100% mathematically lossless** (verified bit
   - **Live Prefix & Multi-Turn KV/GDN Caching** — sub-second incremental TTFT even at 9K+ tokens
 - **Up to 307,200 Token Context** (`--max-seq 307200`) on 2× 16 GB T4s
 - **Cross-Platform**: Native **Windows (x64)** and **Linux (x64)** binaries, auto-discovering CUDA Driver (`nvcuda.dll` / `libcuda.so.1`), NVRTC, and cuBLAS (CUDA 12.x & 13.x)
+- **Safer Server Defaults**: Binds to `127.0.0.1:8080` by default, supports optional bearer authentication via `T4_API_KEY`, and only enables CORS for explicitly configured origins (`T4_CORS_ORIGINS` or `--cors-origins`)
 - **Built-In Diagnostics**: `gpuinfo --p2p`, `gen`, `bench`, `benchgemm`, `T4_Q4_PROF=1`, `T4_MTP_PROF=1`, `T4_KPROF=1`
 
 ---
@@ -129,7 +130,7 @@ cd .\t4engine
 
 # Start OpenAI API server
 .\t4engine.exe serve C:\models\qwen4\Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf `
-  --host 0.0.0.0 --port 8080 --tp 2 --max-seq 307200 --prefill-chunk 2048
+  --host 127.0.0.1 --port 8080 --tp 2 --max-seq 307200 --prefill-chunk 2048
 ```
 
 ### Option 2: Build from Source (.NET 10 SDK)
@@ -139,6 +140,18 @@ git clone https://github.com/wesele/t4-engine.git
 cd t4-engine
 dotnet build src/T4Engine/T4Engine.csproj -c Release
 ```
+
+### Server Security
+
+The server binds to `127.0.0.1` by default. To reach it from another machine, bind to a specific trusted interface (for example a Tailscale address) and set an API key in the environment:
+
+```bash
+export T4_API_KEY='replace-with-a-long-random-secret'
+./t4engine serve /path/to/model-00001-of-00002.gguf --host 100.x.y.z --port 8080 --tp 2
+curl http://100.x.y.z:8080/v1/models -H "Authorization: Bearer $T4_API_KEY"
+```
+
+`/health` remains unauthenticated for local supervisors. Model and generation endpoints require the bearer key when `T4_API_KEY` is set. CORS is disabled unless origins are explicitly allow-listed with `T4_CORS_ORIGINS=https://example.com` or `--cors-origins https://example.com`.
 
 ### CLI Generation & Benchmarking
 
