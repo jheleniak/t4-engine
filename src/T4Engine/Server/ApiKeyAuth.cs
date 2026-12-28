@@ -11,6 +11,7 @@ public static class ApiKeyAuth
 {
     public static bool IsAuthorized(string? configuredApiKey, string? authorizationHeader)
     {
+        configuredApiKey = configuredApiKey?.Trim();
         if (string.IsNullOrEmpty(configuredApiKey))
             return true;
 
