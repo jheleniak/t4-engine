@@ -23,6 +23,7 @@ if [[ -z "${T4_EXE:-}" ]]; then
   fi
 fi
 T4_MODEL="${T4_MODEL:-/kaggle/input/qwen4/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf}"
+T4_HOST="${T4_HOST:-127.0.0.1}"
 T4_PORT="${T4_PORT:-8080}"
 
-exec "$T4_EXE" serve "$T4_MODEL" --host 0.0.0.0 --port "$T4_PORT" --tp 2 --max-seq 307200 --prefill-chunk 2048 "$@"
+exec "$T4_EXE" serve "$T4_MODEL" --host "$T4_HOST" --port "$T4_PORT" --tp 2 --max-seq 307200 --prefill-chunk 2048 "$@"

@@ -17,8 +17,11 @@ namespace T4Engine.Server;
 
 public sealed class ServeOptions
 {
-    public string Host = "0.0.0.0";
-    public int Port = 80;
+    // Localhost by default: exposing an unauthenticated inference server on every
+    // interface should be an explicit operator choice (for example --host 0.0.0.0
+    // behind a firewall/Tailscale ACL, ideally with T4_API_KEY set).
+    public string Host = "127.0.0.1";
+    public int Port = 8080;
     public int[] Devices = new[] { 0 };
     public int MaxSeq = 307200;
     public int PrefillChunk = 2048;
@@ -26,6 +29,8 @@ public sealed class ServeOptions
     public string? ModelName;
     public bool DefaultEnableThinking = true;
     public bool MtpEnabled = true;
+    public string? ApiKey;
+    public string[] CorsOrigins = Array.Empty<string>();
 }
 
 public static class OpenAiServer
@@ -111,15 +116,37 @@ public static class OpenAiServer
 
         var app = builder.Build();
 
-        // CORS + OPTIONS preflight + exception logging
+        // Optional CORS allow-list + bearer auth + exception logging.
+        // CORS is disabled unless the operator explicitly configures origins.
         app.Use(async (ctx, next) =>
         {
-            ctx.Response.Headers["Access-Control-Allow-Origin"] = "*";
-            ctx.Response.Headers["Access-Control-Allow-Headers"] = "Content-Type, Authorization";
-            ctx.Response.Headers["Access-Control-Allow-Methods"] = "GET, POST, OPTIONS";
+            string? origin = ctx.Request.Headers.Origin.FirstOrDefault();
+            bool corsAllowed = !string.IsNullOrEmpty(origin)
+                && opts.CorsOrigins.Contains(origin, StringComparer.OrdinalIgnoreCase);
+            if (corsAllowed)
+            {
+                ctx.Response.Headers["Access-Control-Allow-Origin"] = origin!;
+                ctx.Response.Headers["Access-Control-Allow-Headers"] = "Content-Type, Authorization";
+                ctx.Response.Headers["Access-Control-Allow-Methods"] = "GET, POST, OPTIONS";
+                ctx.Response.Headers["Vary"] = "Origin";
+            }
             if (HttpMethods.IsOptions(ctx.Request.Method))
             {
-                ctx.Response.StatusCode = 204;
+                ctx.Response.StatusCode = corsAllowed ? 204 : 403;
+                return;
+            }
+
+            // /health stays unauthenticated for local supervisors/load balancers;
+            // model and generation endpoints require the key when one is configured.
+            if (!ctx.Request.Path.Equals("/health", StringComparison.OrdinalIgnoreCase)
+                && !ApiKeyAuth.IsAuthorized(opts.ApiKey, ctx.Request.Headers.Authorization.FirstOrDefault()))
+            {
+                ctx.Response.StatusCode = 401;
+                ctx.Response.Headers["WWW-Authenticate"] = "Bearer";
+                await Results.Json(new
+                {
+                    error = new { message = "Missing or invalid API key.", type = "authentication_error", param = (string?)null, code = "invalid_api_key" }
+                }, JsonOpts, statusCode: 401).ExecuteAsync(ctx);
                 return;
             }
             try
@@ -179,7 +206,9 @@ public static class OpenAiServer
         app.MapPost("/completions", (HttpContext ctx) => HandleCompletions(ctx, state));
 
         Console.Error.WriteLine($"[serve] model={state.ModelId} devices=[{string.Join(",", opts.Devices)}] tp={opts.Devices.Length} vocab={cfg.Vocab} max_seq={engine.MaxSeq} prefill_chunk={opts.PrefillChunk} thinking={(opts.DefaultEnableThinking ? "on" : "off")}");
-        Console.Error.WriteLine($"[serve] listening on http://{opts.Host}:{opts.Port} (OpenAI API: /v1/models, /v1/chat/completions, /v1/completions)");
+        Console.Error.WriteLine($"[serve] listening on http://{opts.Host}:{opts.Port} (OpenAI API: /v1/models, /v1/chat/completions, /v1/completions) auth={(string.IsNullOrEmpty(opts.ApiKey) ? "off" : "bearer")} cors_origins={opts.CorsOrigins.Length}");
+        if ((opts.Host == "0.0.0.0" || opts.Host == "*") && string.IsNullOrEmpty(opts.ApiKey))
+            Console.Error.WriteLine("[serve] WARNING: listening on all interfaces without an API key. Set T4_API_KEY or bind to 127.0.0.1 / a Tailscale address.");
 
         app.Run();
     }
