@@ -29,6 +29,7 @@ public sealed class ServeOptions
     public string? ModelName;
     public bool DefaultEnableThinking = true;
     public bool MtpEnabled = true;
+    public bool SampledMtpEnabled = false;
     public string? ApiKey;
     public string[] CorsOrigins = Array.Empty<string>();
 }
@@ -760,8 +761,16 @@ public static class OpenAiServer
             var sseToolBatch = new List<(int index, string id, string name, string argsJson)>(2);
             var decTracker = new DecodeProgressTracker(reqTag, maxTokens);
             var mtp = eng as IMtpEngine;
-            bool useMtp = mtp != null && mtp.HasMtp && mtp.MtpEnabled && state.Opts.MtpEnabled && temperature <= 0f && repeatPenalty == 1.0f;
+            bool mtpAvailable = mtp != null && mtp.HasMtp && mtp.MtpEnabled && state.Opts.MtpEnabled;
+            bool deterministic = temperature <= 0f || topK == 1;
+            bool useGreedyMtp = mtpAvailable && deterministic && repeatPenalty == 1.0f;
+            bool useSampledMtp = mtpAvailable && !useGreedyMtp && state.Opts.SampledMtpEnabled;
+            bool useMtp = useGreedyMtp || useSampledMtp;
+            string mtpMode = useGreedyMtp ? "greedy" : useSampledMtp ? "sampled" : "off";
+            long mtpDraftTotal = 0;
+            long mtpAcceptedTotal = 0;
             var pendingMtp = useMtp ? new Queue<int>(4) : null;
+            Console.Error.WriteLine($"{reqTag} mtp_mode={mtpMode} top_p={topP:F2} top_k={topK} min_p={minP:F2} repeat_penalty={repeatPenalty:F2}");
 
             for (int step = 0; step < maxTokens; step++)
             {
@@ -957,7 +966,23 @@ public static class OpenAiServer
                         int maxDraft = Math.Min(5, Math.Min(maxTokens - genIds.Count - 1, eng.MaxSeq - eng.Pos - 6));
                         if (maxDraft > 0)
                         {
-                            var stepToks = mtp!.SpeculativeStepGreedy(next, maxDraft, state.EosId, state.EndOfTextId);
+                            int[] stepToks;
+                            if (useSampledMtp)
+                            {
+                                var sampling = new SamplingOptions(
+                                    temperature, topP, topK, minP, repeatPenalty, genIds.ToArray());
+                                var result = mtp!.SpeculativeStepSampled(
+                                    next, maxDraft, sampling, rng, state.EosId, state.EndOfTextId);
+                                stepToks = result.Tokens;
+                                mtpDraftTotal += result.DraftCount;
+                                mtpAcceptedTotal += result.AcceptedCount;
+                            }
+                            else
+                            {
+                                stepToks = mtp!.SpeculativeStepGreedy(next, maxDraft, state.EosId, state.EndOfTextId);
+                                mtpDraftTotal += mtp.LastDraftCount;
+                                mtpAcceptedTotal += mtp.LastAcceptedCount;
+                            }
                             state.LiveTokens.Add(next);
                             for (int k = 0; k < stepToks.Length - 1; k++)
                                 state.LiveTokens.Add(stepToks[k]);
@@ -1017,7 +1042,8 @@ public static class OpenAiServer
             double pfTps = totalDelta > 0 && pfMs > 0 ? totalDelta / pfMs * 1000.0 : 0;
             double genTps = genIds.Count > 0 && genMs > 0 ? genIds.Count / genMs * 1000.0 : 0;
             DecodeProgressTracker.LogDone(reqTag, genIds.Count, promptIds.Length, pfMs, genMs);
-            Console.Error.WriteLine($"{reqTag} finish={finishReason} reasoning={reasoningSb.Length}ch content={contentSb.Length}ch tool_calls={parsedToolCalls.Count}");
+            double mtpAcceptRate = mtpDraftTotal > 0 ? (double)mtpAcceptedTotal / mtpDraftTotal : 0;
+            Console.Error.WriteLine($"{reqTag} finish={finishReason} reasoning={reasoningSb.Length}ch content={contentSb.Length}ch tool_calls={parsedToolCalls.Count} mtp_mode={mtpMode} mtp_drafted={mtpDraftTotal} mtp_accepted={mtpAcceptedTotal} mtp_accept_rate={mtpAcceptRate:F3}");
 
             int promptToks = promptIds.Length;
             int compToks = genIds.Count;

@@ -1035,6 +1035,8 @@ extern ""C"" __global__ void p2p_ar(
             ModelName = flags.TryGetValue("model-name", out var mn) ? mn : null,
             DefaultEnableThinking = !flags.ContainsKey("no-think"),
             MtpEnabled = !flags.ContainsKey("no-mtp"),
+            SampledMtpEnabled = flags.ContainsKey("sampled-mtp")
+                || Environment.GetEnvironmentVariable("T4_MTP_SAMPLED") == "1",
             // Read secrets from the environment, not argv, so they do not show up
             // in shell history or process listings.
             ApiKey = Environment.GetEnvironmentVariable("T4_API_KEY"),

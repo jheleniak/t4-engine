@@ -1830,8 +1830,13 @@ public sealed class Qwen4Engine : IInferenceEngine, IMtpEngine
         }
     }
 
-    internal (float val, int id, float val2) MtpDraftStepLocal(int tok, int pos, bool usePendingH)
+    internal (float val, int id, float val2) MtpDraftStepLocal(int tok, int pos, bool usePendingH, bool needArgmax = true)
     {
+        // Sampled MTP reads the full draft logits from _mtpLogits. The fused
+        // argmax GEMV reuses _mtpLogits as triples scratch and does not
+        // materialize logits, so sampled drafting must request the
+        // non-fused path (argmaxLogits: false) even though it ignores the
+        // returned argmax triple.
         if (usePendingH && _mtpDeferredCount > 0)
         {
             int cnt = _mtpDeferredCount;
@@ -1840,13 +1845,14 @@ public sealed class Qwen4Engine : IInferenceEngine, IMtpEngine
             var ids = new int[m];
             for (int i = 0; i < cnt; i++) ids[i] = _mtpDeferredIds[i];
             ids[cnt] = tok;
-            RunMtpSmallBatch(ids, m, _mtpH, pos - cnt, computeLogits: true, argmaxLogits: true);
+            RunMtpSmallBatch(ids, m, _mtpH, pos - cnt, computeLogits: true, argmaxLogits: needArgmax);
         }
         else
         {
             IntPtr hSrc = usePendingH ? _dPendingH : _mtpOutH;
-            RunMtpSmallBatch(new[] { tok }, 1, hSrc, pos, computeLogits: true, argmaxLogits: true);
+            RunMtpSmallBatch(new[] { tok }, 1, hSrc, pos, computeLogits: true, argmaxLogits: needArgmax);
         }
+        if (!needArgmax) return (0f, -1, 0f);
         Cuda.DtoH(_argmaxPairs, _argmaxPairsHost, 3);
         return (BitConverter.Int32BitsToSingle(_argmaxPairsHost[1]), _argmaxPairsHost[0], BitConverter.Int32BitsToSingle(_argmaxPairsHost[2]));
     }
@@ -1968,6 +1974,102 @@ public sealed class Qwen4Engine : IInferenceEngine, IMtpEngine
         for (int i = 0; i < accepted; i++) res[i] = drafts[i];
         res[accepted] = nextTok;
         return res;
+    }
+
+    internal void ReadMtpLogits(float[] dst, int dstOffset)
+    {
+        Cuda.DtoH(_mtpLogits, dst, dstOffset, Cfg.Vocab);
+    }
+
+    internal void ReadBatchedLogits(int m, float[] dst, int dstRowStride, int dstOffset)
+    {
+        for (int row = 0; row < m; row++)
+        {
+            IntPtr src = Cuda.Ptr(_logits, (long)row * Cfg.Vocab * 4);
+            Cuda.DtoH(src, dst, dstOffset + row * dstRowStride, Cfg.Vocab);
+        }
+    }
+
+    public SpeculativeStepResult SpeculativeStepSampled(
+        int curTok,
+        int maxDraft,
+        SamplingOptions sampling,
+        Random rng,
+        int eos0,
+        int eos1 = -1)
+    {
+        if (!_hasMtp || !MtpEnabled || maxDraft <= 0)
+        {
+            ForwardToken(curTok);
+            var dist = SamplingDistribution.FromLogits(GetLogits(), sampling);
+            return new SpeculativeStepResult(new[] { dist.Sample(rng) }, 0, 0, false);
+        }
+        maxDraft = Math.Min(maxDraft, MaxSmallM - 1);
+
+        int oldPos = Pos;
+        EnsureMtpSyncedBeforeDraft(oldPos);
+
+        var drafts = new List<int>(maxDraft);
+        var draftDists = new List<SamplingDistribution>(maxDraft);
+        var draftLogits = new float[Cfg.Vocab];
+        int tok = curTok;
+        for (int i = 0; i < maxDraft; i++)
+        {
+            MtpDraftStepLocal(tok, oldPos + i, usePendingH: i == 0, needArgmax: false);
+            ReadMtpLogits(draftLogits, 0);
+            var q = SamplingDistribution.FromLogits(draftLogits, sampling, applyRepeatPenalty: false);
+            int d = q.Sample(rng);
+            drafts.Add(d);
+            draftDists.Add(q);
+            if (d == eos0 || (eos1 >= 0 && d == eos1)) break;
+            tok = d;
+        }
+        LastDraftCount = drafts.Count;
+
+        int m = 1 + drafts.Count;
+        var batch = new int[m];
+        batch[0] = curTok;
+        for (int i = 0; i < drafts.Count; i++) batch[1 + i] = drafts[i];
+
+        int pleBefore = _pleWrite;
+        var convBefore = CaptureConvWrites();
+        ForwardSmallBatch(batch, m, precomputedPle: null, saveSnaps: true);
+
+        var targetLogits = new float[m * Cfg.Vocab];
+        ReadBatchedLogits(m, targetLogits, Cfg.Vocab, 0);
+
+        var recent = new List<int>(sampling.RecentTokens);
+        int accepted = 0;
+        int nextTok = -1;
+        bool rejected = false;
+        for (int i = 0; i < m; i++)
+        {
+            var row = new ReadOnlySpan<float>(targetLogits, i * Cfg.Vocab, Cfg.Vocab);
+            var p = SamplingDistribution.FromLogits(row, sampling, recent);
+            if (i < drafts.Count)
+            {
+                int d = drafts[i];
+                if (SamplingDistribution.AcceptDraft(p.ProbabilityOf(d), draftDists[i].ProbabilityOf(d), rng))
+                {
+                    accepted++;
+                    recent.Add(d);
+                    continue;
+                }
+                nextTok = SamplingDistribution.Residual(p, draftDists[i]).Sample(rng);
+                rejected = true;
+                break;
+            }
+            nextTok = p.Sample(rng);
+        }
+        LastAcceptedCount = accepted;
+
+        int nKept = 1 + accepted;
+        RollbackTrunkAndSyncMtp(oldPos, batch, nKept, pleBefore, convBefore);
+
+        var res = new int[accepted + 1];
+        for (int i = 0; i < accepted; i++) res[i] = drafts[i];
+        res[accepted] = nextTok;
+        return new SpeculativeStepResult(res, drafts.Count, accepted, rejected);
     }
 
     // ---- Argmax / Logits ----
