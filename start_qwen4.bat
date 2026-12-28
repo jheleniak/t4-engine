@@ -28,6 +28,7 @@ if not defined T4_EXE (
   )
 )
 if not defined T4_MODEL set "T4_MODEL=C:\models\qwen4\Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf"
-if not defined T4_PORT set "T4_PORT=80"
+if not defined T4_HOST set "T4_HOST=127.0.0.1"
+if not defined T4_PORT set "T4_PORT=8080"
 
-"%T4_EXE%" serve "%T4_MODEL%" --host 0.0.0.0 --port %T4_PORT% --tp 2 --max-seq 307200 --prefill-chunk 2048 %*
+"%T4_EXE%" serve "%T4_MODEL%" --host %T4_HOST% --port %T4_PORT% --tp 2 --max-seq 307200 --prefill-chunk 2048 %*
