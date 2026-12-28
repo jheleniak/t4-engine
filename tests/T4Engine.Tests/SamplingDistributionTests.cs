@@ -60,6 +60,42 @@ public sealed class SamplingDistributionTests
     }
 
     [Fact]
+    public void CandidateDistributionMatchesFullLogitsWhenCoverageHigh()
+    {
+        float[] logits = { 3, 2, 1, 0, -1 };
+        double total = logits.Sum(v => Math.Exp(v - 3));
+        var cands = logits.Select((v, i) => new LogitCandidate(i, v)).ToList();
+        bool ok = SamplingDistribution.TryFromCandidates(cands, 3, total, Options(topP: 0.95f), 2048, out var sparse, out double coverage);
+        var full = SamplingDistribution.FromLogits(logits, Options(topP: 0.95f));
+        Assert.True(ok);
+        Assert.Equal(1.0, coverage, precision: 10);
+        foreach (int id in full.Probabilities.Keys)
+            Assert.Equal(full.ProbabilityOf(id), sparse!.ProbabilityOf(id), precision: 10);
+    }
+
+    [Fact]
+    public void CandidateDistributionFallsBackWhenCoverageLow()
+    {
+        var cands = new List<LogitCandidate> { new(0, 0), new(1, -0.1f) };
+        bool ok = SamplingDistribution.TryFromCandidates(cands, 0, 100.0, Options(), 2048, out var sparse, out double coverage);
+        Assert.False(ok);
+        Assert.Null(sparse);
+        Assert.True(coverage < 0.999);
+    }
+
+    [Fact]
+    public void CandidateDistributionRespectsTopKAndMinP()
+    {
+        float[] logits = { 4, 3.9f, 0, -1 };
+        double total = logits.Sum(v => Math.Exp(v - 4));
+        var cands = logits.Select((v, i) => new LogitCandidate(i, v)).ToList();
+        bool ok = SamplingDistribution.TryFromCandidates(cands, 4, total, Options(topK: 2, minP: 0.5f), 2048, out var sparse, out _);
+        Assert.True(ok);
+        Assert.Equal(2, sparse!.Probabilities.Count);
+        Assert.Equal(0, sparse.ProbabilityOf(2));
+    }
+
+    [Fact]
     public void SpeculativeSamplingPreservesTargetDistribution()
     {
         var target = SamplingDistribution.FromLogits(new float[] { 1.5f, 0.5f, 0, -0.5f }, Options());

@@ -67,7 +67,7 @@ public sealed class GpuKernels
     IntPtr _q4MoeGroupSort, _q4MoeGroupedGateUp, _q4MoeGroupedDown, _q4AddShexpGated;
     IntPtr _q4MoeGatherF16, _q4MoeTcGateUp, _q4MoeTcDown, _q4MoeScatterAdd;
     IntPtr _q4QsaQkNormRope, _q4IdxKAppend, _q4IdxKPool, _q4IdxQNormRope, _q4LightningIdxScore, _q4LightningIdxScoreTc, _q4IdxTopk512;
-    IntPtr _q4QsaAttnFwd, _q4QsaAttnSplit, _q4QsaAttnReduce, _q4QsaAttnPrefill, _q4QsaAttnPrefillTc, _q4ArgmaxBatch;
+    IntPtr _q4QsaAttnFwd, _q4QsaAttnSplit, _q4QsaAttnReduce, _q4QsaAttnPrefill, _q4QsaAttnPrefillTc, _q4ArgmaxBatch, _q4SampledCandidates;
     IntPtr _gRowScaleQ40, _gRowScaleQ41, _gRowScaleQ5K, _gDeqQ40I8, _gDeqQ41I8, _gDeqQ5KI8, _gF16ToI8Row;
     IntPtr _gemmScratch;
     long _gemmScratchCap;
@@ -1393,6 +1393,7 @@ public sealed class GpuKernels
         _q4QsaAttnPrefill = Cuda.GetFunction(_q4Mod, "q4_qsa_attn_prefill", out _);
         _q4QsaAttnPrefillTc = Cuda.GetFunction(_q4Mod, "q4_qsa_attn_prefill_tc", out _);
         _q4ArgmaxBatch = Cuda.GetFunction(_q4Mod, "q4_argmax_batch", out _);
+        _q4SampledCandidates = Cuda.GetFunction(_q4Mod, "q4_sampled_candidates", out _);
     }
 
     public void RepackQ8_0_2P(IntPtr src, IntPtr pq, IntPtr psc, int rows, int cols, long rowBytes)
@@ -1987,5 +1988,10 @@ public sealed class GpuKernels
     public void Q4ArgmaxBatch(IntPtr logits, int n, int m, IntPtr outPairs)
     {
         Cuda.Launch(_q4ArgmaxBatch, m, 1, 1, 1024, new KArg[] { logits, n, outPairs });
+    }
+
+    public void Q4SampledCandidates(IntPtr logits, int n, int m, float invT, IntPtr outPairs, IntPtr outStats)
+    {
+        Cuda.Launch(_q4SampledCandidates, m, 1, 1, 256, new KArg[] { logits, n, invT, outPairs, outStats });
     }
 }

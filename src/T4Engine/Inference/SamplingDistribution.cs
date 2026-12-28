@@ -10,6 +10,8 @@ public sealed record SamplingOptions(
     float RepeatPenalty,
     int[] RecentTokens);
 
+public readonly record struct LogitCandidate(int Id, float Logit);
+
 /// <summary>Result of one sampled speculative step.</summary>
 public sealed record SpeculativeStepResult(
     int[] Tokens,
@@ -135,6 +137,78 @@ public sealed class SamplingDistribution
         for (int i = 0; i < keep; i++)
             probs[cands[i].Id] = cands[i].Weight / keptSum;
         return new SamplingDistribution(probs);
+    }
+
+    /// <summary>
+    /// Phase-2 sparse construction from GPU-extracted candidates.
+    /// totalSumExp is the full-vocab sum of exp(scaledLogit-maxScaledLogit)
+    /// over the same 20-nat cutoff as FromLogits, so candidate coverage is
+    /// measured against true total mass. Returns false (caller falls back to
+    /// full logits) when coverage is below 99.9% or below top_p.
+    /// Repeat penalty is not handled here; callers fall back when it != 1.
+    /// </summary>
+    public static bool TryFromCandidates(
+        IReadOnlyList<LogitCandidate> candidates,
+        float maxScaledLogit,
+        double totalSumExp,
+        SamplingOptions options,
+        int keepLimit,
+        out SamplingDistribution? distribution,
+        out double coverage)
+    {
+        distribution = null;
+        coverage = 0;
+        if (candidates.Count == 0 || totalSumExp <= 0 || options.Temperature <= 0f || options.TopK == 1)
+            return false;
+        float invT = 1.0f / options.Temperature;
+        var seen = new HashSet<int>();
+        var cands = new List<(double Weight, int Id)>(candidates.Count);
+        foreach (var c in candidates)
+        {
+            if (c.Id < 0 || !seen.Add(c.Id)) continue;
+            double w = Math.Exp(c.Logit * invT - maxScaledLogit);
+            if (w > 0) cands.Add((w, c.Id));
+        }
+        if (cands.Count == 0) return false;
+        cands.Sort((a, b) => b.Weight.CompareTo(a.Weight));
+        if (keepLimit > 0 && cands.Count > keepLimit) cands.RemoveRange(keepLimit, cands.Count - keepLimit);
+        double candSum = 0;
+        foreach (var c in cands) candSum += c.Weight;
+        coverage = candSum / totalSumExp;
+        double required = Math.Max(0.999, options.TopP < 1.0f ? options.TopP : 0.999);
+        if (coverage < required) return false;
+
+        int limit = cands.Count;
+        if (options.TopK > 0 && options.TopK < limit) limit = options.TopK;
+        if (options.MinP > 0f)
+        {
+            double minThresh = cands[0].Weight * options.MinP;
+            int k = 1;
+            while (k < limit && cands[k].Weight >= minThresh) k++;
+            limit = k;
+        }
+        double cum = 0;
+        int keep = 0;
+        for (int i = 0; i < limit; i++)
+        {
+            cum += cands[i].Weight / totalSumExp;
+            keep = i + 1;
+            if (options.TopP < 1.0f && cum >= options.TopP) break;
+        }
+        if (options.TopP < 1.0f && cum < options.TopP) return false;
+        double keptSum = 0;
+        for (int i = 0; i < keep; i++) keptSum += cands[i].Weight;
+        var probs = new Dictionary<int, double>(keep);
+        for (int i = 0; i < keep; i++) probs[cands[i].Id] = cands[i].Weight / keptSum;
+        distribution = new SamplingDistribution(probs);
+        return true;
+    }
+
+    public static int SampledTopKLimit()
+    {
+        string? v = Environment.GetEnvironmentVariable("T4_MTP_SAMPLED_TOPK");
+        if (string.IsNullOrWhiteSpace(v)) return 2048;
+        return int.TryParse(v, out int n) ? Math.Clamp(n, 0, 8192) : 2048;
     }
 
     static HashSet<int>? PenalizedTokens(

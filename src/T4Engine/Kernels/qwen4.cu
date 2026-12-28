@@ -6037,3 +6037,59 @@ extern "C" __global__ void q4_argmax_triples_reduce(
         }
     }
 }
+
+// Sampled-MTP Phase 2 candidate extraction: Grid=m, Block=256.
+// Each thread keeps its local top-8 logits (2048 candidates/row/shard);
+// also outputs scaled max and sum-exp for exact total-mass coverage checks.
+extern "C" __global__ void q4_sampled_candidates(
+    const float* __restrict__ logits, int n, float invT,
+    int* __restrict__ outPairs, float* __restrict__ outStats)
+{
+    const float* lp = logits + (long long)blockIdx.x * n;
+    __shared__ float sMax[8];
+    __shared__ float sSum[8];
+    __shared__ float bMax;
+    int lane = threadIdx.x & 31, wid = threadIdx.x >> 5;
+    float localMax = NINF_F;
+    for (int i = threadIdx.x; i < n; i += blockDim.x) {
+        float v = lp[i] * invT;
+        if (v > localMax) localMax = v;
+    }
+    #pragma unroll
+    for (int o = 16; o > 0; o >>= 1) localMax = fmaxf(localMax, __shfl_down_sync(0xffffffffu, localMax, o));
+    if (lane == 0) sMax[wid] = localMax;
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        float m = NINF_F;
+        for (int i = 0; i < 8; i++) m = fmaxf(m, sMax[i]);
+        bMax = m;
+    }
+    __syncthreads();
+    float topV[8]; int topI[8];
+    #pragma unroll
+    for (int k = 0; k < 8; k++) { topV[k] = NINF_F; topI[k] = -1; }
+    float localSum = 0.0f;
+    for (int i = threadIdx.x; i < n; i += blockDim.x) {
+        float v = lp[i];
+        float sv = v * invT;
+        if (sv > bMax - 20.0f) localSum += expf(sv - bMax);
+        if (v > topV[7]) {
+            int pos = 7;
+            while (pos > 0 && v > topV[pos - 1]) { topV[pos] = topV[pos - 1]; topI[pos] = topI[pos - 1]; pos--; }
+            topV[pos] = v; topI[pos] = i;
+        }
+    }
+    #pragma unroll
+    for (int o = 16; o > 0; o >>= 1) localSum += __shfl_down_sync(0xffffffffu, localSum, o);
+    if (lane == 0) sSum[wid] = localSum;
+    __syncthreads();
+    int* dst = outPairs + (long long)blockIdx.x * 2048 * 2 + threadIdx.x * 16;
+    #pragma unroll
+    for (int k = 0; k < 8; k++) { dst[k * 2] = topI[k]; dst[k * 2 + 1] = __float_as_int(topV[k]); }
+    if (threadIdx.x == 0) {
+        float s = 0.0f;
+        for (int i = 0; i < 8; i++) s += sSum[i];
+        outStats[blockIdx.x * 2] = bMax;
+        outStats[blockIdx.x * 2 + 1] = s;
+    }
+}

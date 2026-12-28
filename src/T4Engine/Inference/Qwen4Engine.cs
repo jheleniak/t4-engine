@@ -112,7 +112,7 @@ public sealed class Qwen4Engine : IInferenceEngine, IMtpEngine
     readonly IntPtr _idxQ, _idxKRaw, _idxTopPools;
     readonly IntPtr _moeLogits, _moeTopIdx, _moeTopW, _moeHidden, _shGate, _shUp, _shOut, _shGateLogit;
     readonly IntPtr _moeUniqExp, _moeUniqCnt, _moeUniqSlots, _moeNumUniq, _moeTicket;
-    readonly IntPtr _logits, _argmaxPairs;
+    readonly IntPtr _logits, _argmaxPairs, _candPairs, _candStats;
     readonly IntPtr _draftOutPQ, _draftOutPSC;
     readonly IntPtr _dPendingH, _mtpH, _mtpEh, _mtpLogits, _mtpOutH;
 
@@ -465,6 +465,8 @@ public sealed class Qwen4Engine : IInferenceEngine, IMtpEngine
 
         _logits = Alloc((long)maxM * cfg.Vocab * 4);
         _argmaxPairs = Alloc(maxM * 12L);
+        _candPairs = Alloc((long)maxM * 2048 * 2 * 4);
+        _candStats = Alloc((long)maxM * 2 * 4);
 
         // Optional Q4_0 2-plane copy of output.weight for MTP Draft only (143 MB/GPU; Verify still uses Q6_K -> 100% lossless!)
         if (_hasMtp && _outWeight.Type == GgmlType.Q6_K && _outWeight.PlaneMode == 5
@@ -1981,6 +1983,39 @@ public sealed class Qwen4Engine : IInferenceEngine, IMtpEngine
         Cuda.DtoH(_mtpLogits, dst, dstOffset, Cfg.Vocab);
     }
 
+    internal (List<LogitCandidate> Cands, float MaxScaled, double SumExp) ReadMtpCandidates(float invT, int idOffset)
+    {
+        K.Q4SampledCandidates(_mtpLogits, Cfg.Vocab, 1, invT, _candPairs, _candStats);
+        return ReadCandidates(1, idOffset)[0];
+    }
+
+    internal (List<LogitCandidate> Cands, float MaxScaled, double SumExp)[] ReadBatchedCandidates(int m, float invT, int idOffset)
+    {
+        K.Q4SampledCandidates(_logits, Cfg.Vocab, m, invT, _candPairs, _candStats);
+        return ReadCandidates(m, idOffset);
+    }
+
+    (List<LogitCandidate> Cands, float MaxScaled, double SumExp)[] ReadCandidates(int m, int idOffset)
+    {
+        var pairs = new int[m * 2048 * 2];
+        var stats = new float[m * 2];
+        Cuda.DtoH(_candPairs, pairs, pairs.Length);
+        Cuda.DtoH(_candStats, stats, stats.Length);
+        var result = new (List<LogitCandidate>, float, double)[m];
+        for (int row = 0; row < m; row++)
+        {
+            var cands = new List<LogitCandidate>(2048);
+            int baseIdx = row * 4096;
+            for (int i = 0; i < 2048; i++)
+            {
+                int id = pairs[baseIdx + i * 2];
+                if (id >= 0) cands.Add(new LogitCandidate(id + idOffset, BitConverter.Int32BitsToSingle(pairs[baseIdx + i * 2 + 1])));
+            }
+            result[row] = (cands, stats[row * 2], stats[row * 2 + 1]);
+        }
+        return result;
+    }
+
     internal void ReadBatchedLogits(int m, float[] dst, int dstRowStride, int dstOffset)
     {
         for (int row = 0; row < m; row++)
@@ -2012,12 +2047,28 @@ public sealed class Qwen4Engine : IInferenceEngine, IMtpEngine
         var drafts = new List<int>(maxDraft);
         var draftDists = new List<SamplingDistribution>(maxDraft);
         var draftLogits = new float[Cfg.Vocab];
+        int topkLimit = SamplingDistribution.SampledTopKLimit();
+        bool useTopK = topkLimit > 0 && sampling.RepeatPenalty == 1.0f && sampling.Temperature > 0f && sampling.TopK != 1;
         int tok = curTok;
         for (int i = 0; i < maxDraft; i++)
         {
             MtpDraftStepLocal(tok, oldPos + i, usePendingH: i == 0, needArgmax: false);
-            ReadMtpLogits(draftLogits, 0);
-            var q = SamplingDistribution.FromLogits(draftLogits, sampling, applyRepeatPenalty: false);
+            SamplingDistribution q;
+            if (useTopK)
+            {
+                var (cands, maxScaled, sumExp) = ReadMtpCandidates(1.0f / sampling.Temperature, 0);
+                if (!SamplingDistribution.TryFromCandidates(cands, maxScaled, sumExp, sampling, topkLimit, out var sparse, out _))
+                {
+                    ReadMtpLogits(draftLogits, 0);
+                    q = SamplingDistribution.FromLogits(draftLogits, sampling, applyRepeatPenalty: false);
+                }
+                else q = sparse!;
+            }
+            else
+            {
+                ReadMtpLogits(draftLogits, 0);
+                q = SamplingDistribution.FromLogits(draftLogits, sampling, applyRepeatPenalty: false);
+            }
             int d = q.Sample(rng);
             drafts.Add(d);
             draftDists.Add(q);
@@ -2035,8 +2086,24 @@ public sealed class Qwen4Engine : IInferenceEngine, IMtpEngine
         var convBefore = CaptureConvWrites();
         ForwardSmallBatch(batch, m, precomputedPle: null, saveSnaps: true);
 
-        var targetLogits = new float[m * Cfg.Vocab];
-        ReadBatchedLogits(m, targetLogits, Cfg.Vocab, 0);
+        SamplingDistribution[]? targetDists = null;
+        if (useTopK)
+        {
+            var rows = ReadBatchedCandidates(m, 1.0f / sampling.Temperature, 0);
+            targetDists = new SamplingDistribution[m];
+            for (int row = 0; row < m; row++)
+            {
+                if (!SamplingDistribution.TryFromCandidates(rows[row].Cands, rows[row].MaxScaled, rows[row].SumExp, sampling, topkLimit, out var sparse, out _))
+                { targetDists = null; break; }
+                targetDists[row] = sparse!;
+            }
+        }
+        float[]? targetLogits = null;
+        if (targetDists == null)
+        {
+            targetLogits = new float[m * Cfg.Vocab];
+            ReadBatchedLogits(m, targetLogits, Cfg.Vocab, 0);
+        }
 
         var recent = new List<int>(sampling.RecentTokens);
         int accepted = 0;
@@ -2044,8 +2111,8 @@ public sealed class Qwen4Engine : IInferenceEngine, IMtpEngine
         bool rejected = false;
         for (int i = 0; i < m; i++)
         {
-            var row = new ReadOnlySpan<float>(targetLogits, i * Cfg.Vocab, Cfg.Vocab);
-            var p = SamplingDistribution.FromLogits(row, sampling, recent);
+            var p = targetDists != null ? targetDists[i]
+                : SamplingDistribution.FromLogits(new ReadOnlySpan<float>(targetLogits!, i * Cfg.Vocab, Cfg.Vocab), sampling, recent);
             if (i < drafts.Count)
             {
                 int d = drafts[i];

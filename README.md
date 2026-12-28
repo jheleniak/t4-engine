@@ -175,6 +175,7 @@ t4engine gen /path/to/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf \
 | `T4_Q4_GRAPH` | `1` | Enable decode/verify CUDA Graph capture (`0` to disable) |
 | `T4_MTP` | `1` | Enable native Multi-Token Prediction speculative decoding |
 | `T4_MTP_SAMPLED` | `0` | Experimental lossless speculative sampling for temperature > 0 (`1` to enable; greedy MTP remains default at temperature 0 / top-k 1) |
+| `T4_MTP_SAMPLED_TOPK` | `2048` | Phase-2 GPU candidate extraction limit for sampled MTP (`0` = Phase-1 full-logits fallback; repeat-penalty requests also fall back) |
 | `T4_MTP_CONF_THR` | `0.55` | Tier-1 MTP confidence early-stop margin threshold (`0` to disable) |
 | `T4_MTP_EXT_THR` | `0.88` | Tier-2 threshold to extend `maxDraft` up to 5 |
 | `T4_TP2_P2P` | `1` | Auto-enable Direct GPU-to-GPU P2P Push AllReduce when supported |

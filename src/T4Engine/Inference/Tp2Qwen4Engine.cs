@@ -464,14 +464,32 @@ public sealed class Tp2Qwen4Engine : IInferenceEngine, IMtpEngine
         var drafts = new List<int>(maxDraft);
         var draftDists = new List<SamplingDistribution>(maxDraft);
         var draftLogits = new float[vocab];
+        int topkLimit = SamplingDistribution.SampledTopKLimit();
+        bool useTopK = topkLimit > 0 && sampling.RepeatPenalty == 1.0f && sampling.Temperature > 0f && sampling.TopK != 1;
         int tok = curTok;
         for (int i = 0; i < maxDraft; i++)
         {
             int step = i;
             int tCur = tok;
             RunParallel(r => _engines[r].MtpDraftStepLocal(tCur, oldPos + step, usePendingH: step == 0, needArgmax: false));
-            RunParallel(r => _engines[r].ReadMtpLogits(draftLogits, r == 0 ? 0 : half));
-            var q = SamplingDistribution.FromLogits(draftLogits, sampling, applyRepeatPenalty: false);
+            SamplingDistribution q;
+            if (useTopK)
+            {
+                var parts = new (List<LogitCandidate> Cands, float MaxScaled, double SumExp)[2];
+                RunParallel(r => parts[r] = _engines[r].ReadMtpCandidates(1.0f / sampling.Temperature, r == 0 ? 0 : half));
+                var (cands, maxScaled, sumExp) = MergeCandidates(parts);
+                if (!SamplingDistribution.TryFromCandidates(cands, maxScaled, sumExp, sampling, topkLimit, out var sparse, out _))
+                {
+                    RunParallel(r => _engines[r].ReadMtpLogits(draftLogits, r == 0 ? 0 : half));
+                    q = SamplingDistribution.FromLogits(draftLogits, sampling, applyRepeatPenalty: false);
+                }
+                else q = sparse!;
+            }
+            else
+            {
+                RunParallel(r => _engines[r].ReadMtpLogits(draftLogits, r == 0 ? 0 : half));
+                q = SamplingDistribution.FromLogits(draftLogits, sampling, applyRepeatPenalty: false);
+            }
             int d = q.Sample(rng);
             drafts.Add(d);
             draftDists.Add(q);
@@ -491,8 +509,26 @@ public sealed class Tp2Qwen4Engine : IInferenceEngine, IMtpEngine
         float[] ple = _engines[0].ComputePleBatchHost(batch, 0, m);
         RunParallel(r => _engines[r].ForwardSmallBatch(batch, m, ple, saveSnaps: true));
 
-        var targetLogits = new float[m * vocab];
-        RunParallel(r => _engines[r].ReadBatchedLogits(m, targetLogits, vocab, r == 0 ? 0 : half));
+        SamplingDistribution[]? targetDists = null;
+        if (useTopK)
+        {
+            var shardRows = new (List<LogitCandidate> Cands, float MaxScaled, double SumExp)[2][];
+            RunParallel(r => shardRows[r] = _engines[r].ReadBatchedCandidates(m, 1.0f / sampling.Temperature, r == 0 ? 0 : half));
+            targetDists = new SamplingDistribution[m];
+            for (int row = 0; row < m; row++)
+            {
+                var (cands, maxScaled, sumExp) = MergeCandidates(new[] { shardRows[0][row], shardRows[1][row] });
+                if (!SamplingDistribution.TryFromCandidates(cands, maxScaled, sumExp, sampling, topkLimit, out var sparse, out _))
+                { targetDists = null; break; }
+                targetDists[row] = sparse!;
+            }
+        }
+        float[]? targetLogits = null;
+        if (targetDists == null)
+        {
+            targetLogits = new float[m * vocab];
+            RunParallel(r => _engines[r].ReadBatchedLogits(m, targetLogits, vocab, r == 0 ? 0 : half));
+        }
 
         var recent = new List<int>(sampling.RecentTokens);
         int accepted = 0;
@@ -500,8 +536,8 @@ public sealed class Tp2Qwen4Engine : IInferenceEngine, IMtpEngine
         bool rejected = false;
         for (int i = 0; i < m; i++)
         {
-            var row = new ReadOnlySpan<float>(targetLogits, i * vocab, vocab);
-            var p = SamplingDistribution.FromLogits(row, sampling, recent);
+            var p = targetDists != null ? targetDists[i]
+                : SamplingDistribution.FromLogits(new ReadOnlySpan<float>(targetLogits!, i * vocab, vocab), sampling, recent);
             if (i < drafts.Count)
             {
                 int d = drafts[i];
@@ -526,6 +562,20 @@ public sealed class Tp2Qwen4Engine : IInferenceEngine, IMtpEngine
         for (int i = 0; i < accepted; i++) res[i] = drafts[i];
         res[accepted] = nextTok;
         return new SpeculativeStepResult(res, drafts.Count, accepted, rejected);
+    }
+
+    static (List<LogitCandidate> Cands, float MaxScaled, double SumExp) MergeCandidates(
+        (List<LogitCandidate> Cands, float MaxScaled, double SumExp)[] parts)
+    {
+        float maxScaled = Math.Max(parts[0].MaxScaled, parts[1].MaxScaled);
+        double sumExp = 0;
+        var cands = new List<LogitCandidate>(parts[0].Cands.Count + parts[1].Cands.Count);
+        foreach (var part in parts)
+        {
+            sumExp += Math.Exp(part.MaxScaled - maxScaled) * part.SumExp;
+            cands.AddRange(part.Cands);
+        }
+        return (cands, maxScaled, sumExp);
     }
 
     public int GreedyNext()
