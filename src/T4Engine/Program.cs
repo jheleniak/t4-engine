@@ -1026,8 +1026,8 @@ extern ""C"" __global__ void p2p_ar(
         int[] devices = ParseDevices(flags);
         var opts = new ServeOptions
         {
-            Host = flags.TryGetValue("host", out var hs) ? hs : "0.0.0.0",
-            Port = flags.TryGetValue("port", out var ps) ? int.Parse(ps) : 80,
+            Host = flags.TryGetValue("host", out var hs) ? hs : "127.0.0.1",
+            Port = flags.TryGetValue("port", out var ps) ? int.Parse(ps) : 8080,
             Devices = devices,
             MaxSeq = flags.TryGetValue("max-seq", out var mq) ? int.Parse(mq) : 307200,
             PrefillChunk = flags.TryGetValue("prefill-chunk", out var pcf) ? int.Parse(pcf) : 2048,
@@ -1035,6 +1035,13 @@ extern ""C"" __global__ void p2p_ar(
             ModelName = flags.TryGetValue("model-name", out var mn) ? mn : null,
             DefaultEnableThinking = !flags.ContainsKey("no-think"),
             MtpEnabled = !flags.ContainsKey("no-mtp"),
+            // Read secrets from the environment, not argv, so they do not show up
+            // in shell history or process listings.
+            ApiKey = Environment.GetEnvironmentVariable("T4_API_KEY"),
+            CorsOrigins = (flags.TryGetValue("cors-origins", out var cors)
+                    ? cors
+                    : Environment.GetEnvironmentVariable("T4_CORS_ORIGINS") ?? "")
+                .Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries),
         };
         if (opts.MaxSeq < 1 || opts.MaxSeq > 307200)
             throw new ArgumentException($"max-seq {opts.MaxSeq} must be between 1 and 307200");
