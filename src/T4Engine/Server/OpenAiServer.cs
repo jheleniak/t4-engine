@@ -796,6 +796,12 @@ public static class OpenAiServer
                 if (byteBuf.Count > 0)
                 {
                     byte[] arr = byteBuf.ToArray();
+                    // A single token can decode to more than the initial buffer
+                    // (and the stateful decoder may also flush pending bytes),
+                    // so size the char buffer for this token before decoding.
+                    int neededChars = arr.Length + 16;
+                    if (charBuf.Length < neededChars)
+                        charBuf = new char[neededChars];
                     charsWritten = utf8Decoder.GetChars(arr, 0, arr.Length, charBuf, 0, flush: false);
                 }
                 string piece = charsWritten > 0 ? new string(charBuf, 0, charsWritten) : "";
